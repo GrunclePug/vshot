@@ -1,31 +1,42 @@
-# vshot - A screen selection and capture tool for X11 and Wayland.
+# vshot - A screen selection and capture tool for Wayland and X11.
 # See LICENSE file for copyright and license details.
 
 include config.mk
 
-SRC = $(shell find cmd internal -name '*.go') go.mod go.sum config.mk
+.PHONY: all build run test fmt lint clean sweep install uninstall
 
-all: bin/vshot
+all: build
 
-# A real file target, so `sudo make install` after `make` only copies and
-# doesn't rebuild as root.
-bin/vshot: ${SRC}
-	@mkdir -p bin
-	${GO} build ${GOFLAGS} -ldflags "${LDFLAGS}" -o $@ ./cmd/vshot
+build: sweep
+	$(CARGO) build --release --locked
 
-test:
-	${GO} vet ./...
-	${GO} test ./...
+run: sweep
+	$(CARGO) run -- $(ARGS)
+
+test: sweep
+	$(CARGO) test --workspace --all-targets
+	$(CARGO) test --workspace --doc
+
+fmt:
+	$(CARGO) fmt --all
+
+lint: sweep
+	$(CARGO) clippy --workspace --all-targets --locked -- -D warnings
 
 clean:
-	rm -rf bin
+	$(CARGO) clean
 
-install: bin/vshot
-	@mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp -f bin/vshot $(DESTDIR)$(PREFIX)/bin
-	@chmod 755 $(DESTDIR)$(PREFIX)/bin/vshot
+sweep:
+	@size=$$(du -s --block-size=1G target 2>/dev/null | cut -f1); \
+	if [ -n "$$size" ] && [ "$$size" -ge $(TARGET_MAX) ]; then \
+		echo "target/ is $${size}G, sweeping workspace builds"; \
+		$(CARGO) clean --workspace; \
+		size=$$(du -s --block-size=1G target 2>/dev/null | cut -f1); \
+		if [ -n "$$size" ] && [ "$$size" -ge $(TARGET_MAX) ]; then $(CARGO) clean; fi; \
+	fi
+
+install:
+	install -Dm755 target/release/$(APP) $(DESTDIR)$(PREFIX)/bin/$(APP)
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/vshot
-
-.PHONY: all test clean install uninstall
+	$(RM) $(DESTDIR)$(PREFIX)/bin/$(APP)

@@ -1,6 +1,3 @@
-# Binary
-bin/
-
-# OS Specific
+/target
 .DS_Store
 Thumbs.db
