@@ -247,7 +247,12 @@ impl HeadlessRiver {
         let swm_sock = runtime_dir
             .path()
             .join(format!("stream-{socket_name}.sock"));
-        while !swm_sock.exists() && Instant::now() < deadline {
+        while !swm_sock.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for swm socket {}",
+                swm_sock.display()
+            );
             thread::sleep(Duration::from_millis(20));
         }
 
@@ -778,7 +783,12 @@ fn headless_wayland_per_output_shows_single_active_bar() {
     input.type_text("y");
     let status = vshot
         .wait_timeout(Duration::from_secs(3))
-        .expect("vshot did not exit after y");
+        .unwrap_or_else(|| {
+            panic!(
+                "vshot did not exit after y (stderr: {})",
+                vshot.read_stderr()
+            )
+        });
     assert!(status.success(), "vshot exited with {status}");
 
     let clip_png = decode_png_file(&clip_out);

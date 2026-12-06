@@ -60,6 +60,7 @@ use self::xkb::Keymap;
 pub const CLIPBOARD_CMD: &[&str] = &["wl-copy", "--type", "image/png"];
 
 const BTN_LEFT: u32 = 0x110; // Linux evdev BTN_LEFT
+const SLOT_ALIGN: usize = 64; // matches smithay-client-toolkit SlotPool::new_slot alignment
 
 /// Runs `vshot` on the Wayland compositor named by `$WAYLAND_DISPLAY` (falling back to `wayland-0`).
 ///
@@ -140,7 +141,6 @@ pub fn run(all: bool) -> Result<()> {
         capture: None,
         apps: Vec::new(),
         views: Vec::new(),
-        active_view: None,
         fatal_error: None,
     };
 
@@ -440,6 +440,21 @@ fn checked_shm_pool_len(a: usize, b: usize) -> Result<usize> {
     Ok(total)
 }
 
+/// Computes the 64-byte-aligned double-buffer `SlotPool` size for an `Xrgb8888` overlay so
+/// both slots fit without triggering an internal pool resize/doubling that could exceed `i32`.
+fn checked_overlay_pool_len(width: i32, height: i32) -> Result<usize> {
+    let w = usize::try_from(width).context("overlay width negative")?;
+    let h = usize::try_from(height).context("overlay height negative")?;
+    let stride = w
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("overlay stride overflow"))?;
+    let frame_bytes = checked_shm_pool_len(stride, h)?;
+    let aligned_slot = frame_bytes
+        .checked_next_multiple_of(SLOT_ALIGN)
+        .ok_or_else(|| anyhow!("aligned overlay slot size overflow"))?;
+    checked_shm_pool_len(aligned_slot, 2)
+}
+
 fn assign_apps(state: &mut WaylandState, shots: Vec<RgbaImage>) -> Result<()> {
     let clipboard: Vec<String> = CLIPBOARD_CMD.iter().map(|s| (*s).to_string()).collect();
 
@@ -448,10 +463,10 @@ fn assign_apps(state: &mut WaylandState, shots: Vec<RgbaImage>) -> Result<()> {
             let rect = shot.bounds();
             let app = App::new(shot, clipboard.clone());
             let app_idx = state.apps.len();
-            state.apps.push(app);
+            state.apps.push(ManagedApp::new(app));
             attach_view(
                 &mut state.views[i],
-                &mut state.apps[app_idx],
+                &mut state.apps[app_idx].app,
                 app_idx,
                 rect,
                 &state.shm,
@@ -498,9 +513,9 @@ fn assign_apps(state: &mut WaylandState, shots: Vec<RgbaImage>) -> Result<()> {
     }
 
     let app = App::new(composite, clipboard);
-    state.apps.push(app);
+    state.apps.push(ManagedApp::new(app));
     for (view, rect) in state.views.iter_mut().zip(rects) {
-        attach_view(view, &mut state.apps[0], 0, rect, &state.shm)?;
+        attach_view(view, &mut state.apps[0].app, 0, rect, &state.shm)?;
     }
 
     Ok(())
@@ -522,20 +537,49 @@ fn attach_view(
     let dim_img = dimmed(&app.image, rect, WAYLAND_THEME)?;
     view.dim = to_bgrx(&dim_img, dim_img.bounds());
 
-    let stride = usize::try_from(rect.width())
-        .context("overlay width negative")?
-        .checked_mul(4)
-        .ok_or_else(|| anyhow!("overlay stride overflow"))?;
-    let buf_bytes = checked_shm_pool_len(
-        stride,
-        usize::try_from(rect.height()).context("overlay height negative")?,
-    )?;
-    let pool_len = checked_shm_pool_len(buf_bytes, 2)?;
+    let pool_len = checked_overlay_pool_len(rect.width(), rect.height())?;
     let pool = SlotPool::new(pool_len, shm).context("create overlay shm pool")?;
     view.pool = Some(pool);
     view.buffers = [None, None];
     view.dirty = true;
     Ok(())
+}
+
+struct ManagedApp<P = wl_pointer::WlPointer> {
+    app: App,
+    drag_owner: Option<P>,
+}
+
+impl<P: Clone + PartialEq> ManagedApp<P> {
+    fn new(app: App) -> Self {
+        Self {
+            app,
+            drag_owner: None,
+        }
+    }
+
+    fn try_press(&mut self, owner: &P, pt: Point) -> bool {
+        if self.drag_owner.is_some() {
+            return false;
+        }
+        self.app.press(pt);
+        self.drag_owner = Some(owner.clone());
+        true
+    }
+
+    fn drag_if_owned(&mut self, owner: &P, pt: Point) -> bool {
+        if self.drag_owner.as_ref() != Some(owner) {
+            return false;
+        }
+        self.app.drag(pt)
+    }
+
+    fn release_if_owned(&mut self, owner: &P) {
+        if self.drag_owner.as_ref() == Some(owner) {
+            self.app.release();
+            self.drag_owner = None;
+        }
+    }
 }
 
 struct View {
@@ -580,6 +624,7 @@ struct SeatPointer {
     pointer: wl_pointer::WlPointer,
     cursor_dev: Option<WpCursorShapeDeviceV1>,
     pointer_view: Option<usize>,
+    last_view: Option<usize>,
     px: f64,
     py: f64,
     press_app: Option<usize>,
@@ -589,6 +634,22 @@ struct SeatKeyboard {
     seat: wl_seat::WlSeat,
     keyboard: wl_keyboard::WlKeyboard,
     keymap: Keymap,
+    focused_view: Option<usize>,
+    last_view: Option<usize>,
+}
+
+/// Resolves which view a seat's commands target: its current hovered pointer view, else the
+/// last view that seat's pointer entered, else that seat's keyboard focus / last keyboard view.
+fn resolve_seat_target(
+    pointer_view: Option<usize>,
+    last_pointer_view: Option<usize>,
+    keyboard_focus: Option<usize>,
+    last_keyboard_view: Option<usize>,
+) -> Option<usize> {
+    pointer_view
+        .or(last_pointer_view)
+        .or(keyboard_focus)
+        .or(last_keyboard_view)
 }
 
 struct WaylandState {
@@ -603,9 +664,8 @@ struct WaylandState {
     keyboards: Vec<SeatKeyboard>,
 
     capture: Option<CaptureState>,
-    apps: Vec<App>,
+    apps: Vec<ManagedApp>,
     views: Vec<View>,
-    active_view: Option<usize>,
     fatal_error: Option<anyhow::Error>,
 }
 
@@ -618,11 +678,37 @@ impl WaylandState {
     }
 
     fn done(&self) -> bool {
-        self.apps.iter().any(App::done)
+        self.apps.iter().any(|slot| slot.app.done())
+    }
+
+    fn seat_active_view(&self, seat: &wl_seat::WlSeat) -> Option<usize> {
+        let ptr = self.pointers.iter().find(|p| &p.seat == seat);
+        let kbd = self.keyboards.iter().find(|k| &k.seat == seat);
+        resolve_seat_target(
+            ptr.and_then(|p| p.pointer_view),
+            ptr.and_then(|p| p.last_view),
+            kbd.and_then(|k| k.focused_view),
+            kbd.and_then(|k| k.last_view),
+        )
     }
 
     fn has_bar(&self, view_idx: usize) -> bool {
-        self.all || self.active_view == Some(view_idx)
+        if self.all {
+            return true;
+        }
+        self.pointers
+            .iter()
+            .map(|p| &p.seat)
+            .chain(self.keyboards.iter().map(|k| &k.seat))
+            .any(|seat| self.seat_active_view(seat) == Some(view_idx))
+    }
+
+    fn mark_view_dirty(&mut self, view_idx: Option<usize>) {
+        if let Some(idx) = view_idx
+            && let Some(v) = self.views.get_mut(idx)
+        {
+            v.dirty = true;
+        }
     }
 
     fn view_index_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
@@ -637,27 +723,6 @@ impl WaylandState {
                 view.dirty = true;
             }
         }
-    }
-
-    fn activate(&mut self, view_idx: usize) {
-        if self.active_view == Some(view_idx) {
-            return;
-        }
-        if let Some(prev) = self.active_view
-            && let Some(v) = self.views.get_mut(prev)
-        {
-            v.dirty = true;
-        }
-        self.active_view = Some(view_idx);
-        if let Some(v) = self.views.get_mut(view_idx) {
-            v.dirty = true;
-        }
-    }
-
-    fn seat_has_hovered_pointer(&self, seat: &wl_seat::WlSeat) -> bool {
-        self.pointers
-            .iter()
-            .any(|p| &p.seat == seat && p.pointer_view.is_some())
     }
 
     fn draw_all(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -701,7 +766,7 @@ impl WaylandState {
 
             let buf = view.buffers[slot_idx].as_ref().expect("buffer initialized");
             let canvas = buf.canvas(pool).expect("checked canvas availability");
-            let app_state = &self.apps[app_idx].state;
+            let app_state = &self.apps[app_idx].app.state;
             let frame = OverlayFrame {
                 width: w,
                 height: h,
@@ -860,10 +925,21 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WaylandState> for KeyboardUserData {
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 let seat = state.keyboards[kbd_idx].seat.clone();
-                if !state.seat_has_hovered_pointer(&seat)
-                    && let Some(idx) = state.view_index_for_surface(&surface)
-                {
-                    state.activate(idx);
+                let prev_active = state.seat_active_view(&seat);
+                let entered = state.view_index_for_surface(&surface);
+                state.keyboards[kbd_idx].focused_view = entered;
+                if entered.is_some() {
+                    state.keyboards[kbd_idx].last_view = entered;
+                }
+                let next_active = state.seat_active_view(&seat);
+                if prev_active != next_active {
+                    state.mark_view_dirty(prev_active);
+                    state.mark_view_dirty(next_active);
+                }
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if state.view_index_for_surface(&surface) == state.keyboards[kbd_idx].focused_view {
+                    state.keyboards[kbd_idx].focused_view = None;
                 }
             }
             wl_keyboard::Event::Key {
@@ -876,17 +952,20 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WaylandState> for KeyboardUserData {
                 {
                     return;
                 }
-                if state.active_view.is_none() {
-                    state.activate(0);
-                }
-                let Some(view_idx) = state.active_view else {
-                    return;
+                let seat = state.keyboards[kbd_idx].seat.clone();
+                let view_idx = match state.seat_active_view(&seat) {
+                    Some(idx) => idx,
+                    None => {
+                        state.keyboards[kbd_idx].last_view = Some(0);
+                        state.mark_view_dirty(Some(0));
+                        0
+                    }
                 };
                 let Some(app_idx) = state.views[view_idx].app_idx else {
                     return;
                 };
                 if let Some(sym) = state.keyboards[kbd_idx].keymap.keysym(key) {
-                    state.apps[app_idx].key(sym);
+                    state.apps[app_idx].app.key(sym);
                     state.redraw_app(app_idx);
                 }
             }
@@ -1009,7 +1088,7 @@ impl LayerShellHandler for WaylandState {
         if let Some(app_idx) = view.app_idx {
             let scale = ((f64::from(view.rect.width()) / f64::from(w)).round() as i32).max(1);
             view.scale = scale;
-            self.apps[app_idx].state.scale = scale;
+            self.apps[app_idx].app.state.scale = scale;
         }
         view.dirty = true;
     }
@@ -1044,6 +1123,7 @@ impl SeatHandler for WaylandState {
                         pointer,
                         cursor_dev,
                         pointer_view: None,
+                        last_view: None,
                         px: 0.0,
                         py: 0.0,
                         press_app: None,
@@ -1059,6 +1139,8 @@ impl SeatHandler for WaylandState {
                     seat,
                     keyboard,
                     keymap: Keymap::new(),
+                    focused_view: None,
+                    last_view: None,
                 });
             }
             _ => {}
@@ -1072,14 +1154,15 @@ impl SeatHandler for WaylandState {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        let prev_active = self.seat_active_view(&seat);
         match capability {
             Capability::Pointer => {
                 if let Some(pos) = self.pointers.iter().position(|p| p.seat == seat) {
                     let p = self.pointers.remove(pos);
                     if let Some(app_idx) = p.press_app
-                        && let Some(app) = self.apps.get_mut(app_idx)
+                        && let Some(slot) = self.apps.get_mut(app_idx)
                     {
-                        app.release();
+                        slot.release_if_owned(&p.pointer);
                     }
                     if let Some(dev) = p.cursor_dev {
                         dev.destroy();
@@ -1099,14 +1182,20 @@ impl SeatHandler for WaylandState {
             }
             _ => {}
         }
+        let next_active = self.seat_active_view(&seat);
+        if prev_active != next_active {
+            self.mark_view_dirty(prev_active);
+            self.mark_view_dirty(next_active);
+        }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
-        let mut released_apps = Vec::new();
+        let prev_active = self.seat_active_view(&seat);
+        let mut released = Vec::new();
         self.pointers.retain(|p| {
             if p.seat == seat {
                 if let Some(app_idx) = p.press_app {
-                    released_apps.push(app_idx);
+                    released.push((app_idx, p.pointer.clone()));
                 }
                 if let Some(dev) = &p.cursor_dev {
                     dev.destroy();
@@ -1119,9 +1208,9 @@ impl SeatHandler for WaylandState {
                 true
             }
         });
-        for app_idx in released_apps {
-            if let Some(app) = self.apps.get_mut(app_idx) {
-                app.release();
+        for (app_idx, pointer) in released {
+            if let Some(slot) = self.apps.get_mut(app_idx) {
+                slot.release_if_owned(&pointer);
             }
         }
         self.keyboards.retain(|k| {
@@ -1134,6 +1223,7 @@ impl SeatHandler for WaylandState {
                 true
             }
         });
+        self.mark_view_dirty(prev_active);
     }
 }
 
@@ -1151,10 +1241,17 @@ impl PointerHandler for WaylandState {
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
+                    let seat = self.pointers[ptr_idx].seat.clone();
+                    let prev_active = self.seat_active_view(&seat);
                     let view_idx = self.view_index_for_surface(&event.surface);
                     self.pointers[ptr_idx].pointer_view = view_idx;
-                    if let Some(idx) = view_idx {
-                        self.activate(idx);
+                    if view_idx.is_some() {
+                        self.pointers[ptr_idx].last_view = view_idx;
+                    }
+                    let next_active = self.seat_active_view(&seat);
+                    if prev_active != next_active {
+                        self.mark_view_dirty(prev_active);
+                        self.mark_view_dirty(next_active);
                     }
                     if let Some(dev) = &self.pointers[ptr_idx].cursor_dev {
                         dev.set_shape(serial, Shape::Crosshair);
@@ -1188,15 +1285,16 @@ impl PointerHandler for WaylandState {
                         continue;
                     };
                     let pt = self.views[idx].app_point(px, py);
-                    self.apps[app_idx].press(pt);
-                    self.pointers[ptr_idx].press_app = Some(app_idx);
-                    self.redraw_app(app_idx);
+                    if self.apps[app_idx].try_press(pointer, pt) {
+                        self.pointers[ptr_idx].press_app = Some(app_idx);
+                        self.redraw_app(app_idx);
+                    }
                 }
                 PointerEventKind::Release { button, .. } => {
                     if button == BTN_LEFT
                         && let Some(app_idx) = self.pointers[ptr_idx].press_app.take()
                     {
-                        self.apps[app_idx].release();
+                        self.apps[app_idx].release_if_owned(pointer);
                     }
                 }
                 PointerEventKind::Axis { .. } => {}
@@ -1217,7 +1315,8 @@ impl WaylandState {
         };
         if self.pointers[ptr_idx].press_app == Some(app_idx) {
             let pt = self.views[view_idx].app_point(x, y);
-            if self.apps[app_idx].drag(pt) {
+            let owner = self.pointers[ptr_idx].pointer.clone();
+            if self.apps[app_idx].drag_if_owned(&owner, pt) {
                 self.redraw_app(app_idx);
             }
         }
@@ -1252,5 +1351,67 @@ mod tests {
         );
         assert!(checked_shm_pool_len(0, 100).is_err());
         assert!(checked_shm_pool_len(usize::try_from(i32::MAX).unwrap(), 2).is_err());
+    }
+
+    #[test]
+    fn overlay_pool_len_accounts_for_slot_alignment_and_i32_limit() {
+        // 16383x8193 is not 64-byte aligned per frame; reserving two aligned slots avoids
+        // SlotPool doubling past i32::MAX on the second buffer allocation.
+        let pool = checked_overlay_pool_len(16383, 8193).unwrap();
+        assert_eq!(pool % (SLOT_ALIGN * 2), 0);
+        assert!(i32::try_from(pool).is_ok());
+        assert!(pool >= 16383 * 8193 * 4 * 2);
+
+        // Two frames exceeding i32::MAX (even just across the boundary after alignment) fail.
+        assert!(checked_overlay_pool_len(16383, 16385).is_err());
+        assert!(checked_overlay_pool_len(16384, 16384).is_err());
+        assert!(checked_overlay_pool_len(0, 100).is_err());
+        assert!(checked_overlay_pool_len(-1, 100).is_err());
+    }
+
+    #[test]
+    fn managed_app_prevents_second_pointer_from_stealing_or_ending_drag() {
+        let img = RgbaImage::new(100, 100).unwrap();
+        let mut slot = ManagedApp::new(App::new(img, Vec::new()));
+
+        // Pointer 1 starts a drag.
+        assert!(slot.try_press(&1u32, Point::new(10, 10)));
+        assert!(slot.drag_if_owned(&1u32, Point::new(40, 40)));
+        assert_eq!(slot.app.state.selection, Rect::new(10, 10, 41, 41));
+
+        // Pointer 2 cannot overwrite the drag, move it, or release it.
+        assert!(!slot.try_press(&2u32, Point::new(80, 80)));
+        assert!(!slot.drag_if_owned(&2u32, Point::new(90, 90)));
+        slot.release_if_owned(&2u32);
+        assert_eq!(slot.app.state.selection, Rect::new(10, 10, 41, 41));
+
+        // Pointer 1 still owns and can continue dragging, then release.
+        assert!(slot.drag_if_owned(&1u32, Point::new(50, 60)));
+        assert_eq!(slot.app.state.selection, Rect::new(10, 10, 51, 61));
+        slot.release_if_owned(&1u32);
+
+        // Once released, pointer 2 can start a new drag.
+        assert!(slot.try_press(&2u32, Point::new(70, 70)));
+        assert!(slot.drag_if_owned(&2u32, Point::new(80, 80)));
+        assert_eq!(slot.app.state.selection, Rect::new(70, 70, 81, 81));
+    }
+
+    #[test]
+    fn seat_target_prefers_seat_pointer_then_keyboard_focus() {
+        // Active hovered pointer wins over keyboard focus.
+        assert_eq!(
+            resolve_seat_target(Some(0), Some(1), Some(2), Some(3)),
+            Some(0)
+        );
+        // Last pointer view wins after pointer leave over keyboard focus.
+        assert_eq!(
+            resolve_seat_target(None, Some(1), Some(2), Some(3)),
+            Some(1)
+        );
+        // Before any pointer event on this seat, keyboard focus is used.
+        assert_eq!(resolve_seat_target(None, None, Some(2), Some(3)), Some(2));
+        // Last keyboard view is retained if keyboard leaves without a pointer.
+        assert_eq!(resolve_seat_target(None, None, None, Some(3)), Some(3));
+        assert_eq!(resolve_seat_target(None, None, None, None), None);
     }
 }
