@@ -1,13 +1,7 @@
-# vshot version
-VERSION = 0.1.0
+# vshot build configuration, included by the Makefile.
 
-# paths
-PREFIX = /usr/local
-
-# flags
-GOFLAGS = -trimpath
-# -s -w: strip symbol table and DWARF; -X: inject version string
-LDFLAGS = -s -w -X main.Version=${VERSION}
-
-# compiler
-GO = go
+APP = vshot
+PREFIX ?= /usr/local
+CARGO ?= cargo
+# Keep target/ under this many GiB (see the sweep target).
+TARGET_MAX ?= 6
