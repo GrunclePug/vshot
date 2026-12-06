@@ -188,25 +188,25 @@ struct HeadlessRiver {
 }
 
 impl HeadlessRiver {
+    /// Starts the session, or returns `None` when a required tool is missing and
+    /// `VSHOT_ALLOW_SKIP_HEADLESS=1` is set. Panics when a tool is missing otherwise.
     fn start(outputs: u32) -> Option<Self> {
-        if !command_exists("river") || !command_exists("grim") {
-            return None;
-        }
         // River 0.5 requires a window manager binding `river_layer_shell_v1` to keep
         // wlr-layer-shell overlays alive. Start `swm` directly with `-c` and an isolated
         // empty XDG_CONFIG_HOME so the user's personal river init script is never executed.
-        if !command_exists("swm") {
-            eprintln!("skipping headless Wayland test: swm not installed");
+        if !require_headless_tools() {
             return None;
         }
 
         // Keep XDG_RUNTIME_DIR short (Unix sockets cap sun_path at 108 bytes).
         let runtime_dir = tempfile::Builder::new()
             .prefix("vs")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .expect("create private XDG_RUNTIME_DIR");
         let config_dir = tempfile::Builder::new()
             .prefix("vc")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .expect("create private XDG_CONFIG_HOME");
 
@@ -582,11 +582,40 @@ fn find_wayland_socket(dir: &Path) -> Option<String> {
     None
 }
 
+/// Tools the headless session needs on `PATH`.
+const HEADLESS_TOOLS: [&str; 3] = ["river", "swm", "grim"];
+
+/// Opt-out that lets the headless tests skip when a required tool is missing.
+const ALLOW_SKIP_ENV: &str = "VSHOT_ALLOW_SKIP_HEADLESS";
+
+/// Returns whether every headless tool is installed. When one is missing, returns
+/// `false` only if `VSHOT_ALLOW_SKIP_HEADLESS=1` is set, and panics otherwise so a
+/// missing tool never passes silently.
+fn require_headless_tools() -> bool {
+    let missing: Vec<&str> = HEADLESS_TOOLS
+        .into_iter()
+        .filter(|tool| !command_exists(tool))
+        .collect();
+    if missing.is_empty() {
+        return true;
+    }
+    let missing = missing.join(", ");
+    assert!(
+        std::env::var_os(ALLOW_SKIP_ENV).is_some_and(|v| v == "1"),
+        "headless Wayland tests need {missing} on PATH; install them or set {ALLOW_SKIP_ENV}=1 to skip"
+    );
+    eprintln!("skipping headless Wayland test: {missing} not installed ({ALLOW_SKIP_ENV}=1)");
+    false
+}
+
 fn command_exists(name: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    std::env::split_paths(&paths).any(|dir| {
+        fs::metadata(dir.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
 }
 
 fn wait_for_grim<F>(
@@ -622,7 +651,6 @@ where
 #[test]
 fn headless_wayland_select_save_and_yank() {
     let Some(river) = HeadlessRiver::start(1) else {
-        eprintln!("skipping headless Wayland test: river, swm, or grim not installed");
         return;
     };
 
@@ -696,7 +724,6 @@ fn headless_wayland_select_save_and_yank() {
 #[test]
 fn headless_wayland_multi_output_all_flag_and_esc() {
     let Some(river) = HeadlessRiver::start(2) else {
-        eprintln!("skipping headless Wayland multi-output test: river, swm, or grim not installed");
         return;
     };
 
@@ -751,7 +778,6 @@ fn headless_wayland_multi_output_all_flag_and_esc() {
 #[test]
 fn headless_wayland_per_output_shows_single_active_bar() {
     let Some(river) = HeadlessRiver::start(2) else {
-        eprintln!("skipping headless Wayland per-output test: river, swm, or grim not installed");
         return;
     };
 
