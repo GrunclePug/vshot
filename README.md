@@ -82,9 +82,11 @@ Compile-time defaults and themes live in `src/config.rs` (edit and rebuild to cu
 ## Development
 
 * `make run ARGS="--all"` — run a debug build
-* `make test` — run unit, doc, and headless Wayland integration tests (Wayland tests run in an isolated headless `river` + `swm` session with `grim`, skipping cleanly if those binaries are absent)
+* `make test` — run unit, doc, and headless Wayland integration tests (Wayland tests run in an isolated headless `river` + `swm` session with `grim`, failing if any of them is missing unless `VSHOT_ALLOW_SKIP_HEADLESS=1` is set)
 * `make fmt` — format with `rustfmt`
+* `make fmt-check` — check formatting without changing files
 * `make lint` — run `clippy` with `-D warnings`
+* `make ci` — run `fmt-check`, `lint`, and `test`
 * `make build` — build a stripped release binary
 * `make clean` — remove build artifacts
 
