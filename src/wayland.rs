@@ -4,6 +4,9 @@ pub mod format;
 pub mod render;
 pub mod xkb;
 
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
 use anyhow::{Context, Result, anyhow, bail};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData},
@@ -58,14 +61,14 @@ pub const CLIPBOARD_CMD: &[&str] = &["wl-copy", "--type", "image/png"];
 
 const BTN_LEFT: u32 = 0x110; // Linux evdev BTN_LEFT
 
-/// Runs `vshot` on the Wayland compositor named by `$WAYLAND_DISPLAY`.
+/// Runs `vshot` on the Wayland compositor named by `$WAYLAND_DISPLAY` (falling back to `wayland-0`).
 ///
 /// # Errors
 ///
 /// Returns an error if connecting to the compositor, binding required protocols,
 /// capturing outputs, or presenting overlays fails.
 pub fn run(all: bool) -> Result<()> {
-    let conn = Connection::connect_to_env().context("connect to Wayland compositor")?;
+    let conn = connect_wayland().context("connect to Wayland compositor")?;
     let (globals, mut event_queue) =
         registry_queue_init::<WaylandState>(&conn).context("initialize Wayland registry")?;
     let qh = event_queue.handle();
@@ -133,18 +136,15 @@ pub fn run(all: bool) -> Result<()> {
         all,
         pointers: Vec::new(),
         keyboards: Vec::new(),
-        keymap: Keymap::new(),
 
         capture: None,
         apps: Vec::new(),
         views: Vec::new(),
-        pointer_view: None,
         active_view: None,
-        press_app: None,
         fatal_error: None,
     };
 
-    // Roundtrip to receive initial wl_output, xdg_output, and wl_seat capability events.
+    // Roundtrip twice to receive initial wl_output, xdg_output, and wl_seat capability events.
     event_queue
         .roundtrip(&mut state)
         .context("initial Wayland roundtrip")?;
@@ -153,19 +153,21 @@ pub fn run(all: bool) -> Result<()> {
         .context("secondary Wayland roundtrip")?;
     state.check_fatal()?;
 
-    let outputs: Vec<OutputSnapshot> = state
-        .output_state
-        .outputs()
-        .filter_map(|wl_output| {
-            let info = state.output_state.info(&wl_output)?;
-            Some(OutputSnapshot {
-                wl_output,
-                label: info.name.unwrap_or_else(|| info.id.to_string()),
-                logical_position: info.logical_position,
-                transform: info.transform,
-            })
-        })
-        .collect();
+    let mut outputs = Vec::new();
+    for wl_output in state.output_state.outputs() {
+        let info = state
+            .output_state
+            .info(&wl_output)
+            .ok_or_else(|| anyhow!("missing metadata for advertised wl_output"))?;
+        outputs.push(OutputSnapshot {
+            wl_output,
+            label: info.name.unwrap_or_else(|| info.id.to_string()),
+            logical_position: info.logical_position,
+            logical_size: info.logical_size,
+            scale_factor: info.scale_factor.max(1),
+            transform: info.transform,
+        });
+    }
 
     if outputs.is_empty() {
         bail!("no outputs");
@@ -179,7 +181,7 @@ pub fn run(all: bool) -> Result<()> {
     }
 
     // Create fullscreen overlay layer surfaces on every output and wait for configure.
-    for output in &outputs {
+    for (output, shot) in outputs.iter().zip(shots.iter()) {
         let surface = compositor.create_surface(&qh);
         let layer = layer_shell.create_layer_surface(
             &qh,
@@ -194,14 +196,17 @@ pub fn run(all: bool) -> Result<()> {
         let viewport = viewporter.get_viewport(layer.wl_surface(), &qh, NoEvents);
         layer.commit();
 
+        let (fallback_logical_w, fallback_logical_h) = fallback_logical_size(output, shot);
+
         state.views.push(View {
             output_pos: output.logical_position,
             layer,
             viewport,
             logical_w: 0,
             logical_h: 0,
-            px: 0.0,
-            py: 0.0,
+            fallback_logical_w,
+            fallback_logical_h,
+            configured: false,
             app_idx: None,
             rect: Rect::EMPTY,
             bright: Vec::new(),
@@ -214,11 +219,7 @@ pub fn run(all: bool) -> Result<()> {
         });
     }
 
-    while state
-        .views
-        .iter()
-        .any(|v| v.logical_w == 0 || v.logical_h == 0)
-    {
+    while state.views.iter().any(|v| !v.configured) {
         conn.flush().context("flush Wayland connection")?;
         event_queue
             .blocking_dispatch(&mut state)
@@ -244,10 +245,47 @@ pub fn run(all: bool) -> Result<()> {
     }
 }
 
+fn connect_wayland() -> Result<Connection> {
+    let has_socket = std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if has_socket || has_display {
+        return Connection::connect_to_env().map_err(anyhow::Error::from);
+    }
+
+    // Match the original Go behavior when `--backend wayland` is forced without
+    // WAYLAND_DISPLAY set: try `$XDG_RUNTIME_DIR/wayland-0`.
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow!("XDG_RUNTIME_DIR is not set"))?;
+    let path = PathBuf::from(runtime_dir).join("wayland-0");
+    let stream =
+        UnixStream::connect(&path).with_context(|| format!("connect to {}", path.display()))?;
+    Connection::from_socket(stream).map_err(anyhow::Error::from)
+}
+
+fn fallback_logical_size(output: &OutputSnapshot, shot: &RgbaImage) -> (u32, u32) {
+    if let Some((w, h)) = output.logical_size
+        && w > 0
+        && h > 0
+    {
+        return (
+            u32::try_from(w).expect("w > 0"),
+            u32::try_from(h).expect("h > 0"),
+        );
+    }
+    let scale = u32::try_from(output.scale_factor.max(1)).expect("scale >= 1");
+    (
+        (shot.width() / scale).max(1),
+        (shot.height() / scale).max(1),
+    )
+}
+
 struct OutputSnapshot {
     wl_output: wl_output::WlOutput,
     label: String,
     logical_position: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
+    scale_factor: i32,
     transform: wl_output::Transform,
 }
 
@@ -342,10 +380,11 @@ fn capture_output(
         (fmt, layout, cap.width, cap.height, cap.stride)
     };
 
-    let pool_len = usize::try_from(stride)
-        .ok()
-        .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
-        .ok_or_else(|| anyhow!("output {}: capture buffer size overflow", output.label))?;
+    let pool_len = checked_shm_pool_len(
+        usize::try_from(stride).context("capture stride overflows usize")?,
+        usize::try_from(height).context("capture height overflows usize")?,
+    )
+    .with_context(|| format!("output {}", output.label))?;
 
     let mut pool = RawPool::new(pool_len, &state.shm)
         .with_context(|| format!("output {}: create capture shm pool", output.label))?;
@@ -387,6 +426,18 @@ fn capture_output(
     buffer.destroy();
     frame.destroy();
     Ok(img)
+}
+
+/// Validates that `a * b` fits in `i32` (the `wl_shm.create_pool` protocol limit) and `usize`.
+fn checked_shm_pool_len(a: usize, b: usize) -> Result<usize> {
+    let total = a
+        .checked_mul(b)
+        .ok_or_else(|| anyhow!("shm pool size overflow"))?;
+    if total == 0 {
+        bail!("shm pool size must be non-zero");
+    }
+    i32::try_from(total).context("shm pool size exceeds Wayland i32 limit")?;
+    Ok(total)
 }
 
 fn assign_apps(state: &mut WaylandState, shots: Vec<RgbaImage>) -> Result<()> {
@@ -468,13 +519,19 @@ fn attach_view(
     view.scale = scale;
     app.state.scale = scale;
     view.bright = to_bgrx(&app.image, rect);
-    let dim_img = dimmed(&app.image, rect, WAYLAND_THEME);
+    let dim_img = dimmed(&app.image, rect, WAYLAND_THEME)?;
     view.dim = to_bgrx(&dim_img, dim_img.bounds());
 
-    let buf_bytes = usize::try_from(rect.width()).expect("width > 0")
-        * usize::try_from(rect.height()).expect("height > 0")
-        * 4;
-    let pool = SlotPool::new(buf_bytes * 2, shm).context("create overlay shm pool")?;
+    let stride = usize::try_from(rect.width())
+        .context("overlay width negative")?
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("overlay stride overflow"))?;
+    let buf_bytes = checked_shm_pool_len(
+        stride,
+        usize::try_from(rect.height()).context("overlay height negative")?,
+    )?;
+    let pool_len = checked_shm_pool_len(buf_bytes, 2)?;
+    let pool = SlotPool::new(pool_len, shm).context("create overlay shm pool")?;
     view.pool = Some(pool);
     view.buffers = [None, None];
     view.dirty = true;
@@ -487,8 +544,9 @@ struct View {
     viewport: WpViewport,
     logical_w: u32,
     logical_h: u32,
-    px: f64,
-    py: f64,
+    fallback_logical_w: u32,
+    fallback_logical_h: u32,
+    configured: bool,
     app_idx: Option<usize>,
     rect: Rect,
     bright: Vec<u8>,
@@ -501,19 +559,18 @@ struct View {
 }
 
 impl View {
-    fn app_point(&self) -> Point {
+    fn app_point(&self, px: f64, py: f64) -> Point {
         if self.logical_w == 0 || self.logical_h == 0 {
             return self.rect.min();
         }
-        let x = (self.px * f64::from(self.rect.width()) / f64::from(self.logical_w)).floor() as i32;
-        let y =
-            (self.py * f64::from(self.rect.height()) / f64::from(self.logical_h)).floor() as i32;
+        let x = (px * f64::from(self.rect.width()) / f64::from(self.logical_w)).floor() as i32;
+        let y = (py * f64::from(self.rect.height()) / f64::from(self.logical_h)).floor() as i32;
         self.rect.min().add(Point::new(x, y))
     }
 
-    fn on_bar(&self, has_bar: bool) -> bool {
+    fn on_bar(&self, px: f64, py: f64, has_bar: bool) -> bool {
         has_bar
-            && (self.app_point().y - self.rect.min_y)
+            && (self.app_point(px, py).y - self.rect.min_y)
                 >= self.rect.height() - BAR_HEIGHT * self.scale
     }
 }
@@ -522,11 +579,16 @@ struct SeatPointer {
     seat: wl_seat::WlSeat,
     pointer: wl_pointer::WlPointer,
     cursor_dev: Option<WpCursorShapeDeviceV1>,
+    pointer_view: Option<usize>,
+    px: f64,
+    py: f64,
+    press_app: Option<usize>,
 }
 
 struct SeatKeyboard {
     seat: wl_seat::WlSeat,
     keyboard: wl_keyboard::WlKeyboard,
+    keymap: Keymap,
 }
 
 struct WaylandState {
@@ -539,14 +601,11 @@ struct WaylandState {
     all: bool,
     pointers: Vec<SeatPointer>,
     keyboards: Vec<SeatKeyboard>,
-    keymap: Keymap,
 
     capture: Option<CaptureState>,
     apps: Vec<App>,
     views: Vec<View>,
-    pointer_view: Option<usize>,
     active_view: Option<usize>,
-    press_app: Option<usize>,
     fatal_error: Option<anyhow::Error>,
 }
 
@@ -593,6 +652,12 @@ impl WaylandState {
         if let Some(v) = self.views.get_mut(view_idx) {
             v.dirty = true;
         }
+    }
+
+    fn seat_has_hovered_pointer(&self, seat: &wl_seat::WlSeat) -> bool {
+        self.pointers
+            .iter()
+            .any(|p| &p.seat == seat && p.pointer_view.is_some())
     }
 
     fn draw_all(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
@@ -747,10 +812,14 @@ impl Dispatch2<ZwlrScreencopyFrameV1, WaylandState> for ScreencopyFrameData {
                     cap.stride = stride;
                 }
             }
-            zwlr_screencopy_frame_v1::Event::Flags {
-                flags: WEnum::Value(f),
-            } => {
-                cap.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                let parsed = match flags {
+                    WEnum::Value(f) => f,
+                    WEnum::Unknown(bits) => {
+                        zwlr_screencopy_frame_v1::Flags::from_bits_truncate(bits)
+                    }
+                };
+                cap.y_invert = parsed.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 cap.ready = true;
@@ -772,22 +841,26 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WaylandState> for KeyboardUserData {
     fn event(
         &self,
         state: &mut WaylandState,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &Connection,
         _: &QueueHandle<WaylandState>,
     ) {
+        let Some(kbd_idx) = state.keyboards.iter().position(|k| &k.keyboard == keyboard) else {
+            return;
+        };
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 if format != WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
                     return;
                 }
-                if let Err(err) = state.keymap.load_fd(fd, size) {
+                if let Err(err) = state.keyboards[kbd_idx].keymap.load_fd(fd, size) {
                     state.fatal_error = Some(err.context("keymap"));
                 }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
-                if state.pointer_view.is_none()
+                let seat = state.keyboards[kbd_idx].seat.clone();
+                if !state.seat_has_hovered_pointer(&seat)
                     && let Some(idx) = state.view_index_for_surface(&surface)
                 {
                     state.activate(idx);
@@ -812,7 +885,7 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WaylandState> for KeyboardUserData {
                 let Some(app_idx) = state.views[view_idx].app_idx else {
                     return;
                 };
-                if let Some(sym) = state.keymap.keysym(key) {
+                if let Some(sym) = state.keyboards[kbd_idx].keymap.keysym(key) {
                     state.apps[app_idx].key(sym);
                     state.redraw_app(app_idx);
                 }
@@ -824,9 +897,12 @@ impl Dispatch2<wl_keyboard::WlKeyboard, WaylandState> for KeyboardUserData {
                 group,
                 ..
             } => {
-                state
-                    .keymap
-                    .set_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                state.keyboards[kbd_idx].keymap.set_modifiers(
+                    mods_depressed,
+                    mods_latched,
+                    mods_locked,
+                    group,
+                );
             }
             _ => {}
         }
@@ -906,23 +982,36 @@ impl LayerShellHandler for WaylandState {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        let (w, h) = configure.new_size;
-        if let Some(view) = self.views.iter_mut().find(|v| &v.layer == layer)
-            && w > 0
-            && h > 0
-        {
-            view.logical_w = w;
-            view.logical_h = h;
-            if let (Ok(wi), Ok(hi)) = (i32::try_from(w), i32::try_from(h)) {
-                view.viewport.set_destination(wi, hi);
-            }
-            if let Some(app_idx) = view.app_idx {
-                let scale = ((f64::from(view.rect.width()) / f64::from(w)).round() as i32).max(1);
-                view.scale = scale;
-                self.apps[app_idx].state.scale = scale;
-            }
-            view.dirty = true;
+        let Some(view) = self.views.iter_mut().find(|v| &v.layer == layer) else {
+            return;
+        };
+        let w = if configure.new_size.0 > 0 {
+            configure.new_size.0
+        } else {
+            view.fallback_logical_w
+        };
+        let h = if configure.new_size.1 > 0 {
+            configure.new_size.1
+        } else {
+            view.fallback_logical_h
+        };
+        if w == 0 || h == 0 {
+            self.fatal_error = Some(anyhow!("compositor configured zero-sized overlay"));
+            return;
         }
+
+        view.logical_w = w;
+        view.logical_h = h;
+        view.configured = true;
+        if let (Ok(wi), Ok(hi)) = (i32::try_from(w), i32::try_from(h)) {
+            view.viewport.set_destination(wi, hi);
+        }
+        if let Some(app_idx) = view.app_idx {
+            let scale = ((f64::from(view.rect.width()) / f64::from(w)).round() as i32).max(1);
+            view.scale = scale;
+            self.apps[app_idx].state.scale = scale;
+        }
+        view.dirty = true;
     }
 }
 
@@ -954,6 +1043,10 @@ impl SeatHandler for WaylandState {
                         seat,
                         pointer,
                         cursor_dev,
+                        pointer_view: None,
+                        px: 0.0,
+                        py: 0.0,
+                        press_app: None,
                     });
                 }
             }
@@ -962,7 +1055,11 @@ impl SeatHandler for WaylandState {
                     return;
                 }
                 let keyboard = seat.get_keyboard(qh, KeyboardUserData);
-                self.keyboards.push(SeatKeyboard { seat, keyboard });
+                self.keyboards.push(SeatKeyboard {
+                    seat,
+                    keyboard,
+                    keymap: Keymap::new(),
+                });
             }
             _ => {}
         }
@@ -979,14 +1076,16 @@ impl SeatHandler for WaylandState {
             Capability::Pointer => {
                 if let Some(pos) = self.pointers.iter().position(|p| p.seat == seat) {
                     let p = self.pointers.remove(pos);
+                    if let Some(app_idx) = p.press_app
+                        && let Some(app) = self.apps.get_mut(app_idx)
+                    {
+                        app.release();
+                    }
                     if let Some(dev) = p.cursor_dev {
                         dev.destroy();
                     }
                     if p.pointer.version() >= 3 {
                         p.pointer.release();
-                    }
-                    if self.pointers.is_empty() {
-                        self.pointer_view = None;
                     }
                 }
             }
@@ -1003,8 +1102,12 @@ impl SeatHandler for WaylandState {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        let mut released_apps = Vec::new();
         self.pointers.retain(|p| {
             if p.seat == seat {
+                if let Some(app_idx) = p.press_app {
+                    released_apps.push(app_idx);
+                }
                 if let Some(dev) = &p.cursor_dev {
                     dev.destroy();
                 }
@@ -1016,8 +1119,10 @@ impl SeatHandler for WaylandState {
                 true
             }
         });
-        if self.pointers.is_empty() {
-            self.pointer_view = None;
+        for app_idx in released_apps {
+            if let Some(app) = self.apps.get_mut(app_idx) {
+                app.release();
+            }
         }
         self.keyboards.retain(|k| {
             if k.seat == seat {
@@ -1040,51 +1145,56 @@ impl PointerHandler for WaylandState {
         pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let Some(ptr_idx) = self.pointers.iter().position(|p| &p.pointer == pointer) else {
+            return;
+        };
         for event in events {
             match event.kind {
                 PointerEventKind::Enter { serial } => {
-                    let idx = self.view_index_for_surface(&event.surface);
-                    self.pointer_view = idx;
-                    if let Some(idx) = idx {
+                    let view_idx = self.view_index_for_surface(&event.surface);
+                    self.pointers[ptr_idx].pointer_view = view_idx;
+                    if let Some(idx) = view_idx {
                         self.activate(idx);
                     }
-                    if let Some(sp) = self.pointers.iter().find(|p| &p.pointer == pointer)
-                        && let Some(dev) = &sp.cursor_dev
-                    {
+                    if let Some(dev) = &self.pointers[ptr_idx].cursor_dev {
                         dev.set_shape(serial, Shape::Crosshair);
                     }
-                    self.handle_motion(event.position.0, event.position.1);
+                    self.handle_motion(ptr_idx, event.position.0, event.position.1);
                 }
                 PointerEventKind::Leave { .. } => {
-                    if self.view_index_for_surface(&event.surface) == self.pointer_view {
-                        self.pointer_view = None;
+                    if self.view_index_for_surface(&event.surface)
+                        == self.pointers[ptr_idx].pointer_view
+                    {
+                        self.pointers[ptr_idx].pointer_view = None;
                     }
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.handle_motion(event.position.0, event.position.1);
+                    self.handle_motion(ptr_idx, event.position.0, event.position.1);
                 }
                 PointerEventKind::Press { button, .. } => {
                     if button != BTN_LEFT {
                         continue;
                     }
-                    let Some(idx) = self.pointer_view else {
+                    let Some(idx) = self.pointers[ptr_idx].pointer_view else {
                         continue;
                     };
+                    let px = self.pointers[ptr_idx].px;
+                    let py = self.pointers[ptr_idx].py;
                     let has_bar = self.has_bar(idx);
-                    if self.views[idx].on_bar(has_bar) {
+                    if self.views[idx].on_bar(px, py, has_bar) {
                         continue;
                     }
                     let Some(app_idx) = self.views[idx].app_idx else {
                         continue;
                     };
-                    let pt = self.views[idx].app_point();
+                    let pt = self.views[idx].app_point(px, py);
                     self.apps[app_idx].press(pt);
-                    self.press_app = Some(app_idx);
+                    self.pointers[ptr_idx].press_app = Some(app_idx);
                     self.redraw_app(app_idx);
                 }
                 PointerEventKind::Release { button, .. } => {
                     if button == BTN_LEFT
-                        && let Some(app_idx) = self.press_app.take()
+                        && let Some(app_idx) = self.pointers[ptr_idx].press_app.take()
                     {
                         self.apps[app_idx].release();
                     }
@@ -1096,18 +1206,17 @@ impl PointerHandler for WaylandState {
 }
 
 impl WaylandState {
-    fn handle_motion(&mut self, x: f64, y: f64) {
-        let Some(idx) = self.pointer_view else {
+    fn handle_motion(&mut self, ptr_idx: usize, x: f64, y: f64) {
+        self.pointers[ptr_idx].px = x;
+        self.pointers[ptr_idx].py = y;
+        let Some(view_idx) = self.pointers[ptr_idx].pointer_view else {
             return;
         };
-        let view = &mut self.views[idx];
-        view.px = x;
-        view.py = y;
-        let Some(app_idx) = view.app_idx else {
+        let Some(app_idx) = self.views[view_idx].app_idx else {
             return;
         };
-        if self.press_app == Some(app_idx) {
-            let pt = view.app_point();
+        if self.pointers[ptr_idx].press_app == Some(app_idx) {
+            let pt = self.views[view_idx].app_point(x, y);
             if self.apps[app_idx].drag(pt) {
                 self.redraw_app(app_idx);
             }
@@ -1130,3 +1239,18 @@ impl ProvidesRegistryState for WaylandState {
 
 delegate_registry!(WaylandState);
 delegate_dispatch2!(WaylandState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_pool_len_enforces_i32_limit() {
+        assert_eq!(
+            checked_shm_pool_len(1920 * 4, 1080).unwrap(),
+            1920 * 4 * 1080
+        );
+        assert!(checked_shm_pool_len(0, 100).is_err());
+        assert!(checked_shm_pool_len(usize::try_from(i32::MAX).unwrap(), 2).is_err());
+    }
+}

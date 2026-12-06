@@ -1,6 +1,7 @@
 //! Pure-Rust XKB keymap compilation and keysym lookup via `kbvm`.
 
 use std::fs::File;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 
@@ -9,6 +10,8 @@ use kbvm::lookup::LookupTable;
 use kbvm::xkb::Context as XkbContext;
 use kbvm::xkb::diagnostic::WriteToLog;
 use kbvm::{Components, GroupIndex, Keycode, ModifierMask};
+
+const MAX_KEYMAP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Translates Wayland evdev keycodes and modifier state into X11/XKB keysyms.
 pub struct Keymap {
@@ -47,17 +50,20 @@ impl Keymap {
         if len == 0 {
             bail!("empty keymap");
         }
+        if len > MAX_KEYMAP_BYTES {
+            bail!("keymap size {len} exceeds maximum allowed");
+        }
         let file = File::from(fd);
         let mut buf = vec![0u8; len];
         let mut offset = 0usize;
         while offset < len {
-            let n = file
-                .read_at(&mut buf[offset..], offset as u64)
-                .context("read keymap fd")?;
-            if n == 0 {
-                break;
+            let file_offset = u64::try_from(offset).context("keymap offset overflows u64")?;
+            match file.read_at(&mut buf[offset..], file_offset) {
+                Ok(0) => break,
+                Ok(n) => offset += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err).context("read keymap fd"),
             }
-            offset += n;
         }
         self.load_bytes(&buf[..offset])
     }

@@ -85,6 +85,9 @@ pub fn expand_home(p: &str, home: Option<&Path>) -> Result<PathBuf> {
     }
     if let Some(rest) = p.strip_prefix("~/") {
         let base = home.ok_or_else(|| anyhow!("HOME is not set"))?;
+        // Strip repeated leading slashes so `~//tmp/shot.png` joins under `$HOME`
+        // rather than replacing `base` with an absolute path.
+        let rest = rest.trim_start_matches('/');
         return Ok(base.join(rest));
     }
     Ok(PathBuf::from(p))
@@ -142,17 +145,24 @@ fn copy_to_clipboard(argv: &[String], img: &RgbaImage, crop: Rect) -> Result<()>
         .spawn()
         .with_context(|| program.to_string())?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&png_bytes)
-            .with_context(|| format!("write PNG to {program}"))?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&png_bytes)
+    } else {
+        Ok(())
+    };
 
+    // Always reap the child even if writing to stdin failed (e.g. BrokenPipe when the
+    // clipboard helper exited immediately without draining stdin).
     let status = child
         .wait()
         .with_context(|| format!("wait for {program}"))?;
     if !status.success() {
         bail!("{program}: exited with {status}");
+    }
+    if let Err(err) = write_res
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(err).with_context(|| format!("write PNG to {program}"));
     }
     Ok(())
 }
@@ -183,6 +193,8 @@ mod tests {
             ("", default_dir.join(ts)),
             ("shot.png", default_dir.join("shot.png")),
             ("~/shot.png", PathBuf::from("/home/alice/shot.png")),
+            ("~//tmp/shot.png", PathBuf::from("/home/alice/tmp/shot.png")),
+            ("~///", PathBuf::from("/home/alice")),
             ("/tmp/shot.png", PathBuf::from("/tmp/shot.png")),
             ("/tmp//a/../shot.png", PathBuf::from("/tmp/shot.png")),
             ("~other/shot.png", default_dir.join("~other/shot.png")),
@@ -219,6 +231,26 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_millis(500),
             "clipboard command blocked on background child"
+        );
+    }
+
+    #[test]
+    fn copy_to_clipboard_reaps_child_and_reports_exit_status_on_broken_pipe() {
+        // Build an incompressible >128 KiB image so PNG bytes exceed the 64 KiB pipe buffer.
+        let mut pixels = vec![0u8; 256 * 256 * 4];
+        let mut x: u32 = 0x1234_5678;
+        for b in &mut pixels {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        let img = RgbaImage::from_raw(256, 256, pixels).unwrap();
+        let argv = vec!["sh".to_string(), "-c".to_string(), "exit 7".to_string()];
+        let err = copy_to_clipboard(&argv, &img, img.bounds()).unwrap_err();
+        assert!(
+            err.to_string().contains("exited with"),
+            "expected exit status error instead of broken pipe: {err:#}"
         );
     }
 }

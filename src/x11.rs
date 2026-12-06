@@ -107,7 +107,7 @@ fn handle_event(
             return Ok(true);
         }
         Event::Error(e) => {
-            log::warn!("X11 protocol error: {e:?}");
+            log::error!("X11 protocol error: {e:?}");
         }
         _ => {}
     }

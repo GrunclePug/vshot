@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use clap::{Parser, ValueEnum};
+use clap::{ArgAction, Parser, ValueEnum};
 
 /// Display server backend selection.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -33,7 +33,15 @@ pub enum ResolvedBackend {
 )]
 pub struct Cli {
     /// Capture all monitors as one image instead of the monitor under the pointer.
-    #[arg(long)]
+    #[arg(
+        long,
+        default_value_t = false,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        require_equals = true,
+        action = ArgAction::Set,
+        overrides_with = "all"
+    )]
     pub all: bool,
 
     /// Display backend to use: auto, x11, or wayland.
@@ -41,10 +49,11 @@ pub struct Cli {
     pub backend: Backend,
 }
 
-/// Normalizes legacy Go single-dash flags (`-all`, `-backend`, `-v`) into standard clap flags.
+/// Normalizes legacy Go single-dash flags (`-all`, `-all=bool`, `-backend`, `-v`, `--v`)
+/// into standard clap flags.
 ///
 /// Stops normalizing after a `--` end-of-options sentinel, and leaves the value argument
-/// following `-backend` untouched.
+/// following `-backend` / `--backend` untouched.
 pub fn normalize_legacy_args<I, T>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = T>,
@@ -79,6 +88,10 @@ where
                 out.push(OsString::from("--all"));
                 continue;
             }
+            if let Some(val) = s.strip_prefix("-all=") {
+                out.push(OsString::from(format!("--all={val}")));
+                continue;
+            }
             if s == "-backend" {
                 expect_backend_val = true;
                 out.push(OsString::from("--backend"));
@@ -88,7 +101,7 @@ where
                 out.push(OsString::from(format!("--backend={val}")));
                 continue;
             }
-            if s == "-v" {
+            if s == "-v" || s == "--v" {
                 out.push(OsString::from("-V"));
                 continue;
             }
@@ -149,7 +162,13 @@ mod tests {
         let cases: &[(&[&str], bool, Backend)] = &[
             (&["vshot"], false, Backend::Auto),
             (&["vshot", "--all"], true, Backend::Auto),
+            (&["vshot", "--all=true"], true, Backend::Auto),
+            (&["vshot", "--all=false"], false, Backend::Auto),
             (&["vshot", "-all"], true, Backend::Auto),
+            (&["vshot", "-all=true"], true, Backend::Auto),
+            (&["vshot", "-all=false"], false, Backend::Auto),
+            (&["vshot", "-all", "-all"], true, Backend::Auto),
+            (&["vshot", "--all", "-all=false"], false, Backend::Auto),
             (&["vshot", "--backend", "x11"], false, Backend::X11),
             (&["vshot", "--backend=wayland"], false, Backend::Wayland),
             (&["vshot", "-backend", "x11"], false, Backend::X11),
@@ -167,7 +186,7 @@ mod tests {
 
     #[test]
     fn legacy_and_modern_version_flags_work() {
-        for flag in ["-v", "-V", "--version"] {
+        for flag in ["-v", "--v", "-V", "--version"] {
             let err = parse_args_from(["vshot", flag]).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::DisplayVersion, "flag={flag}");
             let rendered = err.to_string();
@@ -184,6 +203,9 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
 
         let err = parse_args_from(["vshot", "extra"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnknownArgument);
+
+        let err = parse_args_from(["vshot", "--all", "extra"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnknownArgument);
 
         // Ensure `--` stops legacy normalization so `-all` after `--` is rejected as positional.

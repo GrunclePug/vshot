@@ -302,6 +302,10 @@ impl RgbaImage {
     }
 
     /// Returns a slice of row `y` (length `width * 4`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `y >= self.height()`.
     pub fn row(&self, y: u32) -> &[u8] {
         let stride = self.stride();
         let start = usize::try_from(y).expect("y fits in usize") * stride;
@@ -309,6 +313,10 @@ impl RgbaImage {
     }
 
     /// Returns a mutable slice of row `y` (length `width * 4`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `y >= self.height()`.
     pub fn row_mut(&mut self, y: u32) -> &mut [u8] {
         let stride = self.stride();
         let start = usize::try_from(y).expect("y fits in usize") * stride;
@@ -351,14 +359,14 @@ fn checked_byte_len(width: u32, height: u32) -> Result<usize> {
 
 /// Returns a copy of the `rect` subregion of `img` with `theme.mask` blended over it
 /// at strength `theme.mask_alpha`, for drawing the dimmed area outside the selection.
-pub fn dimmed(img: &RgbaImage, rect: Rect, theme: Theme) -> RgbaImage {
+///
+/// # Errors
+///
+/// Returns an error if `rect` does not intersect `img.bounds()`.
+pub fn dimmed(img: &RgbaImage, rect: Rect, theme: Theme) -> Result<RgbaImage> {
     let clipped = rect.intersect(img.bounds());
     if clipped.is_empty() {
-        return RgbaImage {
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
-        };
+        bail!("cannot dim empty image region");
     }
 
     let a = (theme.mask_alpha.clamp(0.0, 1.0) * 256.0) as u32;
@@ -386,11 +394,11 @@ pub fn dimmed(img: &RgbaImage, rect: Rect, theme: Theme) -> RgbaImage {
         }
     }
 
-    RgbaImage {
+    Ok(RgbaImage {
         width: w,
         height: h,
         pixels,
-    }
+    })
 }
 
 /// Converts the `rect` subregion of `img` into `B, G, R, 0xFF` pixel bytes (4 bytes per pixel).
@@ -460,6 +468,7 @@ pub fn encode_png<W: Write>(img: &RgbaImage, crop: Rect, writer: W) -> Result<()
         stream.finish().context("finish PNG stream")?;
     }
 
+    png_writer.finish().context("finish PNG IEND chunk")?;
     Ok(())
 }
 
@@ -503,12 +512,14 @@ mod tests {
             mask_alpha: 0.5,
         };
 
-        let black = dimmed(&img, Rect::new(1, 0, 2, 1), theme);
+        let black = dimmed(&img, Rect::new(1, 0, 2, 1), theme).unwrap();
         assert_eq!(black.pixels(), &[0x10, 0x20, 0x30, 0xff]);
 
-        let full = dimmed(&img, img.bounds(), theme);
+        let full = dimmed(&img, img.bounds(), theme).unwrap();
         assert_eq!(&full.pixels()[..4], &[0x8f, 0x9f, 0xaf, 0xff]);
         assert_eq!(&full.pixels()[4..8], &[0x10, 0x20, 0x30, 0xff]);
+
+        assert!(dimmed(&img, Rect::EMPTY, theme).is_err());
     }
 
     #[test]

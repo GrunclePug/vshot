@@ -65,22 +65,24 @@ Without a filename, `:w` writes a timestamped file (`Screenshot_YYYY-MM-DD_HHMMS
 
 ### Configuration
 
-| Constant / Flag | Location | Default | Description |
+| Variable | Flag | Default | Description |
 | --- | --- | --- | --- |
-| `--all` / `-all` | CLI flag | `false` | Capture all monitors as a single spanning image |
-| `--backend` / `-backend` | CLI flag | `auto` | Display backend (`auto`, `wayland`, `x11`) |
-| `DOT_SIZE` | `src/config.rs` | `4` | Grab handle radius in logical pixels |
-| `DEFAULT_DIR` | `src/config.rs` | `~/Pictures/Screenshots` | Default output directory for `:w` |
-| `TIMESTAMP_FORMAT` | `src/config.rs` | `Screenshot_%Y-%m-%d_%H%M%S.png` | Timestamp filename format for `:w` with no argument |
-| `WAYLAND_THEME` | `src/config.rs` | `#5FD4C4` / `#0E141A` / `#E6EDF0` | Wayland border, bar, text, and mask theme |
-| `X11_THEME` | `src/config.rs` | `#FF00FF` / `#222222` / `#BBBBBB` | X11 border, bar, text, and mask theme |
+| `WAYLAND_DISPLAY` | `--backend` / `-backend` | `auto` | Display backend (`auto`, `wayland`, `x11`); auto selects Wayland when `WAYLAND_DISPLAY` is set |
+| — | `--all` / `-all` | `false` | Capture all monitors as a single spanning image |
+| `RUST_LOG` | — | `error` | Log filter for stderr diagnostics (`error`, `warn`, `info`, `debug`) |
 
-Edit `src/config.rs` and rebuild to customize compile-time settings or themes.
+Compile-time defaults and themes live in `src/config.rs` (edit and rebuild to customize):
+
+* `DOT_SIZE = 4`: Grab handle radius in logical pixels.
+* `DEFAULT_DIR = "~/Pictures/Screenshots"`: Default output directory for `:w`.
+* `TIMESTAMP_FORMAT = "Screenshot_%Y-%m-%d_%H%M%S.png"`: Timestamp filename format for `:w` with no argument.
+* `WAYLAND_THEME`: Border `#5FD4C4` (2px), bar `#0E141A`, text `#E6EDF0`, mask `#0E141A` (50%).
+* `X11_THEME`: Border `#FF00FF` (1px), bar `#222222`, text `#BBBBBB`, mask `#000000` (50%).
 
 ## Development
 
 * `make run ARGS="--all"` — run a debug build
-* `make test` — run unit, integration, and doc tests
+* `make test` — run unit, doc, and headless Wayland integration tests (Wayland tests run in an isolated headless `river` + `swm` session with `grim`, skipping cleanly if those binaries are absent)
 * `make fmt` — format with `rustfmt`
 * `make lint` — run `clippy` with `-D warnings`
 * `make build` — build a stripped release binary

@@ -241,7 +241,8 @@ impl Session {
     /// Returns an error if the image is wider than a single X request or `PutImage` fails.
     pub fn upload_image(&self, img: &RgbaImage) -> Result<Pixmap> {
         let pixmap = self.new_pixmap()?;
-        const PUT_IMAGE_HEADER: usize = 24;
+        // Account for the 24-byte core PutImage header plus 4 bytes for BIG-REQUESTS.
+        const PUT_IMAGE_HEADER: usize = 28;
         let width_usize = usize::try_from(self.width).expect("positive width");
         let height_usize = usize::try_from(self.height).expect("positive height");
         let stride = width_usize * 4;

@@ -139,32 +139,52 @@ fn ascii_to_evdev(ch: char) -> (u32, bool) {
     }
 }
 
-struct ChildGuard(Child);
+struct ChildGuard {
+    child: Child,
+    stderr_log: Option<PathBuf>,
+}
 
 impl ChildGuard {
+    fn new(child: Child, stderr_log: Option<PathBuf>) -> Self {
+        Self { child, stderr_log }
+    }
+
+    fn try_wait(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("try_wait child")
+    }
+
     fn wait_timeout(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Some(status) = self.0.try_wait().expect("try_wait child") {
+            if let Some(status) = self.try_wait() {
                 return Some(status);
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         }
         None
+    }
+
+    fn read_stderr(&self) -> String {
+        self.stderr_log
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_default()
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 struct HeadlessRiver {
-    runtime_dir: TempDir,
-    socket_name: String,
+    // Declared before `runtime_dir`/`config_dir` so river is terminated before temp dirs drop.
     _river: ChildGuard,
+    socket_name: String,
+    runtime_dir: TempDir,
+    config_dir: TempDir,
 }
 
 impl HeadlessRiver {
@@ -172,18 +192,33 @@ impl HeadlessRiver {
         if !command_exists("river") || !command_exists("grim") {
             return None;
         }
+        // River 0.5 requires a window manager binding `river_layer_shell_v1` to keep
+        // wlr-layer-shell overlays alive. Start `swm` directly with `-c` and an isolated
+        // empty XDG_CONFIG_HOME so the user's personal river init script is never executed.
+        if !command_exists("swm") {
+            eprintln!("skipping headless Wayland test: swm not installed");
+            return None;
+        }
+
         // Keep XDG_RUNTIME_DIR short (Unix sockets cap sun_path at 108 bytes).
         let runtime_dir = tempfile::Builder::new()
             .prefix("vs")
             .tempdir_in("/tmp")
             .expect("create private XDG_RUNTIME_DIR");
+        let config_dir = tempfile::Builder::new()
+            .prefix("vc")
+            .tempdir_in("/tmp")
+            .expect("create private XDG_CONFIG_HOME");
 
         let child = Command::new("river")
-            .arg("-no-xwayland")
+            .args(["-no-xwayland", "-c", "exec swm -config /dev/null"])
             .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("RUST_LOG")
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
+            .env("XDG_CONFIG_HOME", config_dir.path())
             .env("WLR_BACKENDS", "headless")
             .env("WLR_LIBINPUT_NO_DEVICES", "1")
             .env("WLR_RENDERER", "pixman")
@@ -193,7 +228,7 @@ impl HeadlessRiver {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn headless river");
-        let guard = ChildGuard(child);
+        let guard = ChildGuard::new(child, None);
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let socket_name = loop {
@@ -205,13 +240,22 @@ impl HeadlessRiver {
                 "timed out waiting for headless river socket in {}",
                 runtime_dir.path().display()
             );
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         };
 
+        // Wait until swm binds river's WM/layer-shell socket (created in our private runtime dir).
+        let swm_sock = runtime_dir
+            .path()
+            .join(format!("stream-{socket_name}.sock"));
+        while !swm_sock.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+
         Some(Self {
-            runtime_dir,
-            socket_name,
             _river: guard,
+            socket_name,
+            runtime_dir,
+            config_dir,
         })
     }
 
@@ -223,9 +267,11 @@ impl HeadlessRiver {
         let out = self.runtime_dir.path().join(filename);
         let status = Command::new("grim")
             .arg(&out)
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("XDG_CONFIG_HOME", self.config_dir.path())
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .status()
             .expect("run grim");
@@ -239,20 +285,26 @@ impl HeadlessRiver {
         new_path.push(":");
         new_path.push(orig_path);
 
+        let log_path = self.runtime_dir.path().join("vshot.stderr.log");
+        let log_file = File::create(&log_path).expect("create vshot stderr log");
+
         let child = Command::new(env!("CARGO_BIN_EXE_vshot"))
             .args(args)
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("RUST_LOG")
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
+            .env("XDG_CONFIG_HOME", self.config_dir.path())
             .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("PATH", new_path)
             .env("VSHOT_CLIP_OUT", clip_out)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::from(log_file))
             .spawn()
             .expect("spawn vshot");
-        ChildGuard(child)
+        ChildGuard::new(child, Some(log_path))
     }
 }
 
@@ -386,11 +438,15 @@ impl VirtualInput {
         self.time_ms
     }
 
-    fn drag(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, width: u32, height: u32) {
+    fn move_to(&mut self, x: u32, y: u32, width: u32, height: u32) {
         let t = self.tick();
-        self.pointer.motion_absolute(t, x0, y0, width, height);
+        self.pointer.motion_absolute(t, x, y, width, height);
         self.pointer.frame();
         self.conn.flush().unwrap();
+    }
+
+    fn drag(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, width: u32, height: u32) {
+        self.move_to(x0, y0, width, height);
         thread::sleep(Duration::from_millis(30));
 
         let t = self.tick();
@@ -400,10 +456,7 @@ impl VirtualInput {
         self.conn.flush().unwrap();
         thread::sleep(Duration::from_millis(30));
 
-        let t = self.tick();
-        self.pointer.motion_absolute(t, x1, y1, width, height);
-        self.pointer.frame();
-        self.conn.flush().unwrap();
+        self.move_to(x1, y1, width, height);
         thread::sleep(Duration::from_millis(30));
 
         let t = self.tick();
@@ -411,7 +464,6 @@ impl VirtualInput {
             .button(t, BTN_LEFT, wl_pointer::ButtonState::Released);
         self.pointer.frame();
         self.conn.flush().unwrap();
-        thread::sleep(Duration::from_millis(80));
     }
 
     fn key(&mut self, evdev: u32, shifted: bool) {
@@ -458,19 +510,50 @@ impl DecodedPng {
     }
 }
 
-fn decode_png_file(path: &Path) -> DecodedPng {
-    let file = File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+fn try_decode_png_file(path: &Path) -> Result<DecodedPng, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
-    let mut reader = decoder.read_info().expect("read PNG header");
-    let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG output size")];
-    let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "missing PNG output buffer size".to_string())?;
+    let mut buf = vec![0u8; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(info.buffer_size());
-    DecodedPng {
+    Ok(DecodedPng {
         width: info.width,
         height: info.height,
         color_type: info.color_type,
         data: buf,
+    })
+}
+
+fn decode_png_file(path: &Path) -> DecodedPng {
+    try_decode_png_file(path).unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
+}
+
+fn wait_for_png_file(path: &Path, vshot: &mut ChildGuard, timeout: Duration) -> DecodedPng {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("file not yet created");
+    while Instant::now() < deadline {
+        match try_decode_png_file(path) {
+            Ok(img) => return img,
+            Err(err) => last_err = err,
+        }
+        if let Some(status) = vshot.try_wait() {
+            panic!(
+                "vshot exited early with {status} while waiting for {} (stderr: {})",
+                path.display(),
+                vshot.read_stderr()
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
     }
+    panic!(
+        "timed out waiting for valid PNG at {}: {last_err} (stderr: {})",
+        path.display(),
+        vshot.read_stderr()
+    );
 }
 
 fn create_wl_copy_stub(dir: &Path) -> PathBuf {
@@ -501,26 +584,40 @@ fn command_exists(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
 }
 
-fn wait_for_overlay(river: &HeadlessRiver, bar_x: u32, bar_y: u32) -> DecodedPng {
+fn wait_for_grim<F>(
+    river: &HeadlessRiver,
+    vshot: &mut ChildGuard,
+    desc: &str,
+    pred: F,
+) -> DecodedPng
+where
+    F: Fn(&DecodedPng) -> bool,
+{
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let shot = river.grim("poll.png");
-        if shot.rgb(bar_x, bar_y) == WAYLAND_THEME.bar {
+        if pred(&shot) {
             return shot;
+        }
+        if let Some(status) = vshot.try_wait() {
+            panic!(
+                "vshot exited early with {status} while waiting for {desc} (stderr: {})",
+                vshot.read_stderr()
+            );
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for vshot overlay status bar at ({bar_x}, {bar_y}); got {:#08x}",
-            shot.rgb(bar_x, bar_y)
+            "timed out waiting for {desc} (stderr: {})",
+            vshot.read_stderr()
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(40));
     }
 }
 
 #[test]
 fn headless_wayland_select_save_and_yank() {
     let Some(river) = HeadlessRiver::start(1) else {
-        eprintln!("skipping headless Wayland test: river or grim not installed");
+        eprintln!("skipping headless Wayland test: river, swm, or grim not installed");
         return;
     };
 
@@ -532,68 +629,69 @@ fn headless_wayland_select_save_and_yank() {
     let clip_out = work.path().join("clipboard.png");
     let save_out = work.path().join("saved.png");
 
+    // Capture baseline background before vshot maps its overlay.
+    let baseline = river.grim("before.png");
+    assert_eq!((baseline.width, baseline.height), (1280, 720));
+
     // Register virtual pointer & keyboard before starting vshot so seat capabilities exist immediately.
     let mut input = VirtualInput::connect(&river.socket_path());
 
     let mut vshot = river.spawn_vshot(&[], &stub_bin, &clip_out);
 
-    // Wait for the overlay + status bar to render on the 1280x720 headless output.
-    let initial = wait_for_overlay(&river, 1200, 710);
+    let initial = wait_for_grim(&river, &mut vshot, "initial status bar", |shot| {
+        shot.rgb(1200, 710) == WAYLAND_THEME.bar
+    });
     assert_eq!((initial.width, initial.height), (1280, 720));
     let bar_has_text = (8..200).any(|x| (696..720).any(|y| initial.rgb(x, y) != WAYLAND_THEME.bar));
     assert!(bar_has_text, "expected status bar text in initial overlay");
 
-    // Drag a selection from (100, 100) to (300, 250) -> inclusive 201x151 region.
+    // Drag a selection from (100, 100) to (300, 250) -> exact inclusive 201x151 region.
     input.drag(100, 100, 300, 250, 1280, 720);
 
-    let selected = river.grim("selected.png");
-    // Top border of selection must match WAYLAND_THEME.border (#5fd4c4).
-    assert_eq!(
-        selected.rgb(200, 100),
-        WAYLAND_THEME.border,
-        "expected teal selection border at top edge"
-    );
+    let selected = wait_for_grim(&river, &mut vshot, "selection border", |shot| {
+        shot.rgb(200, 100) == WAYLAND_THEME.border
+    });
+    // Interior of selection should remain unmodified baseline color.
+    assert_eq!(selected.rgb(200, 175), baseline.rgb(200, 175));
 
     // Save via `:w <save_out><Enter>`.
     let cmd = format!(":w {}", save_out.display());
     input.type_text(&cmd);
     input.key(28, false); // evdev KEY_ENTER
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !save_out.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for :w PNG output"
-        );
-        thread::sleep(Duration::from_millis(30));
-    }
-    let saved_png = decode_png_file(&save_out);
-    assert!(
-        (199..=203).contains(&saved_png.width) && (149..=153).contains(&saved_png.height),
-        "unexpected saved selection size: {}x{}",
-        saved_png.width,
-        saved_png.height
+    let saved_png = wait_for_png_file(&save_out, &mut vshot, Duration::from_secs(3));
+    assert_eq!(
+        (saved_png.width, saved_png.height),
+        (201, 151),
+        "saved selection dimensions must be exact inclusive 201x151"
+    );
+    assert_eq!(
+        saved_png.rgb(100, 75),
+        baseline.rgb(200, 175),
+        "saved selection pixel must match original captured screen"
     );
 
     // Copy to clipboard and exit via `y`.
     input.type_text("y");
     let status = vshot
         .wait_timeout(Duration::from_secs(3))
-        .expect("vshot did not exit after pressing y");
+        .unwrap_or_else(|| {
+            panic!(
+                "vshot did not exit after pressing y (stderr: {})",
+                vshot.read_stderr()
+            )
+        });
     assert!(status.success(), "vshot exited with {status}");
 
     let clip_png = decode_png_file(&clip_out);
-    assert_eq!(
-        (clip_png.width, clip_png.height),
-        (saved_png.width, saved_png.height),
-        "clipboard PNG dimensions should match saved selection"
-    );
+    assert_eq!((clip_png.width, clip_png.height), (201, 151));
+    assert_eq!(clip_png.data, saved_png.data);
 }
 
 #[test]
 fn headless_wayland_multi_output_all_flag_and_esc() {
     let Some(river) = HeadlessRiver::start(2) else {
-        eprintln!("skipping headless Wayland multi-output test: river or grim not installed");
+        eprintln!("skipping headless Wayland multi-output test: river, swm, or grim not installed");
         return;
     };
 
@@ -609,40 +707,80 @@ fn headless_wayland_multi_output_all_flag_and_esc() {
     // Invoke with legacy single-dash `-all` (used by dwm / river-classic configs).
     let mut vshot = river.spawn_vshot(&["-all"], &stub_bin, &clip_out);
 
-    let shot = wait_for_overlay(&river, 1200, 710);
+    let shot = wait_for_grim(&river, &mut vshot, "dual-output -all status bars", |s| {
+        s.width == 2560
+            && s.height == 720
+            && s.rgb(1200, 710) == WAYLAND_THEME.bar
+            && s.rgb(2500, 710) == WAYLAND_THEME.bar
+    });
     assert_eq!((shot.width, shot.height), (2560, 720));
-    // Both outputs must display the status bar under `-all`.
-    assert_eq!(shot.rgb(1200, 710), WAYLAND_THEME.bar);
-    assert_eq!(shot.rgb(2500, 710), WAYLAND_THEME.bar);
 
-    // Drag a selection spanning across the boundary between output 0 (0..1280) and output 1 (1280..2560).
+    // Drag a selection spanning across output 0 (0..1280) and output 1 (1280..2560).
     input.drag(1180, 100, 1380, 250, 2560, 720);
-    let with_sel = river.grim("all_sel.png");
-    // Border must render on BOTH outputs across the monitor boundary.
-    assert_eq!(with_sel.rgb(1220, 100), WAYLAND_THEME.border);
-    assert_eq!(with_sel.rgb(1340, 100), WAYLAND_THEME.border);
+    wait_for_grim(&river, &mut vshot, "cross-monitor selection border", |s| {
+        s.rgb(1220, 100) == WAYLAND_THEME.border && s.rgb(1340, 100) == WAYLAND_THEME.border
+    });
 
-    input.key(1, false); // evdev KEY_ESC -> clears selection, keeps vshot running
-    thread::sleep(Duration::from_millis(120));
-    let cleared = river.grim("all_cleared.png");
-    assert_ne!(
-        cleared.rgb(1220, 100),
-        WAYLAND_THEME.border,
-        "Esc should clear selection border on left output"
-    );
-    assert_ne!(
-        cleared.rgb(1340, 100),
-        WAYLAND_THEME.border,
-        "Esc should clear selection border on right output"
-    );
+    // Esc clears the selection while keeping vshot running.
+    input.key(1, false); // evdev KEY_ESC
+    wait_for_grim(&river, &mut vshot, "selection cleared by Esc", |s| {
+        s.rgb(1220, 100) != WAYLAND_THEME.border && s.rgb(1340, 100) != WAYLAND_THEME.border
+    });
 
     // Press `y` with no selection -> yanks full multi-output 2560x720 capture and exits.
     input.type_text("y");
     let status = vshot
         .wait_timeout(Duration::from_secs(3))
-        .expect("vshot -all did not exit after y");
+        .unwrap_or_else(|| {
+            panic!(
+                "vshot -all did not exit after y (stderr: {})",
+                vshot.read_stderr()
+            )
+        });
     assert!(status.success(), "vshot -all exited with {status}");
 
     let clip_png = decode_png_file(&clip_out);
     assert_eq!((clip_png.width, clip_png.height), (2560, 720));
+}
+
+#[test]
+fn headless_wayland_per_output_shows_single_active_bar() {
+    let Some(river) = HeadlessRiver::start(2) else {
+        eprintln!("skipping headless Wayland per-output test: river, swm, or grim not installed");
+        return;
+    };
+
+    let work = tempfile::Builder::new()
+        .prefix("vp")
+        .tempdir_in("/tmp")
+        .expect("create work dir");
+    let stub_bin = create_wl_copy_stub(work.path());
+    let clip_out = work.path().join("single.png");
+
+    let mut input = VirtualInput::connect(&river.socket_path());
+    let mut vshot = river.spawn_vshot(&[], &stub_bin, &clip_out);
+
+    // Move pointer onto output 0 and wait for the status bar ONLY on output 0.
+    input.move_to(200, 200, 2560, 720);
+    wait_for_grim(&river, &mut vshot, "single active bar on output 0", |s| {
+        s.width == 2560
+            && s.rgb(1200, 710) == WAYLAND_THEME.bar
+            && s.rgb(2500, 710) != WAYLAND_THEME.bar
+    });
+
+    // Move pointer onto output 1 and verify the status bar moves exclusively to output 1.
+    input.move_to(1600, 200, 2560, 720);
+    wait_for_grim(&river, &mut vshot, "single active bar on output 1", |s| {
+        s.rgb(1200, 710) != WAYLAND_THEME.bar && s.rgb(2500, 710) == WAYLAND_THEME.bar
+    });
+
+    // Pressing `y` without `--all` copies only the active 1280x720 output.
+    input.type_text("y");
+    let status = vshot
+        .wait_timeout(Duration::from_secs(3))
+        .expect("vshot did not exit after y");
+    assert!(status.success(), "vshot exited with {status}");
+
+    let clip_png = decode_png_file(&clip_out);
+    assert_eq!((clip_png.width, clip_png.height), (1280, 720));
 }

@@ -27,6 +27,11 @@ pub struct OverlayFrame<'a> {
 }
 
 /// Renders one view's overlay frame into a `B, G, R, X` buffer (`width * 4` stride).
+///
+/// # Panics
+///
+/// Panics if `frame.width` or `frame.height` is negative, or if `dst`, `frame.bright`, or
+/// `frame.dim` is shorter than `frame.width * frame.height * 4`.
 pub fn paint_overlay(dst: &mut [u8], frame: &OverlayFrame<'_>, state: &State) {
     let scale = frame.scale.max(1);
     let theme = WAYLAND_THEME;
@@ -95,10 +100,8 @@ impl Canvas<'_> {
     fn set(&mut self, x: i32, y: i32, rgb: u32) {
         let i = usize::try_from(y).expect("y in bounds") * self.stride
             + usize::try_from(x).expect("x in bounds") * 4;
-        self.pix[i] = rgb as u8;
-        self.pix[i + 1] = (rgb >> 8) as u8;
-        self.pix[i + 2] = (rgb >> 16) as u8;
-        self.pix[i + 3] = 0xff;
+        let [b, g, r, _] = rgb.to_le_bytes();
+        self.pix[i..i + 4].copy_from_slice(&[b, g, r, 0xff]);
     }
 
     fn fill(&mut self, rect: Rect, rgb: u32) {
@@ -106,7 +109,8 @@ impl Canvas<'_> {
         if r.is_empty() {
             return;
         }
-        let bgrx = [rgb as u8, (rgb >> 8) as u8, (rgb >> 16) as u8, 0xff];
+        let [b, g, red, _] = rgb.to_le_bytes();
+        let bgrx = [b, g, red, 0xff];
         let x0 = usize::try_from(r.min_x).expect("clipped >= 0") * 4;
         let x1 = usize::try_from(r.max_x).expect("clipped >= 0") * 4;
         for y in r.min_y..r.max_y {
@@ -210,7 +214,7 @@ mod tests {
             RgbaImage::from_raw(w as u32, h as u32, vec![0xff; (w * h * 4) as usize]).unwrap();
         let rect = img.bounds();
         let bright = to_bgrx(&img, rect);
-        let dim = to_bgrx(&dimmed(&img, rect, WAYLAND_THEME), rect);
+        let dim = to_bgrx(&dimmed(&img, rect, WAYLAND_THEME).unwrap(), rect);
 
         let mut state = State::new(rect);
         state.selection = Rect::new(40, 20, 120, 60);
@@ -249,7 +253,7 @@ mod tests {
             RgbaImage::from_raw(w as u32, h as u32, vec![0xff; (w * h * 4) as usize]).unwrap();
         let rect = img.bounds();
         let bright = to_bgrx(&img, rect);
-        let dim = to_bgrx(&dimmed(&img, rect, WAYLAND_THEME), rect);
+        let dim = to_bgrx(&dimmed(&img, rect, WAYLAND_THEME).unwrap(), rect);
         let state = State::new(rect);
 
         let mut out = vec![0u8; (w * h * 4) as usize];

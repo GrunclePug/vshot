@@ -32,7 +32,7 @@ impl Renderer {
     /// Returns an error if uploading pixmaps or allocating the back buffer fails.
     pub fn new(session: &Session, img: &RgbaImage) -> Result<Self> {
         let bright = session.upload_image(img).context("upload bright pixmap")?;
-        let dim_img = dimmed(img, img.bounds(), X11_THEME);
+        let dim_img = dimmed(img, img.bounds(), X11_THEME)?;
         let dim = session
             .upload_image(&dim_img)
             .context("upload dimmed pixmap")?;
@@ -131,9 +131,15 @@ impl Renderer {
 
         let status = state.status_text();
         let text_bytes: Vec<u8> = status
-            .bytes()
+            .chars()
             .take(255)
-            .map(|b| if (0x20..=0x7e).contains(&b) { b } else { b'?' })
+            .map(|ch| {
+                if ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)) {
+                    ch as u8
+                } else {
+                    b'?'
+                }
+            })
             .collect();
         conn.change_gc(gc, &ChangeGCAux::new().foreground(theme.text))
             .context("set text color")?;
